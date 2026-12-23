@@ -1,0 +1,366 @@
+{
+  "entities": {
+    "Account": {
+      "title": "Bank Account",
+      "description": "Customer Current or Savings bank account with integer-cent balance and rule limits.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the account owner",
+          "maxLength": 128
+        },
+        "accountNumber": {
+          "type": "string",
+          "description": "Unique customer-facing account number",
+          "maxLength": 32,
+          "pattern": "^SB-(CUR|SAV)-[0-9]{4}-[0-9]{4}$"
+        },
+        "accountType": {
+          "type": "string",
+          "description": "CURRENT or SAVINGS",
+          "pattern": "^(CURRENT|SAVINGS)$"
+        },
+        "nickname": {
+          "type": "string",
+          "description": "Friendly display name for the account",
+          "maxLength": 60
+        },
+        "balanceCents": {
+          "type": "integer",
+          "description": "Current balance in fixed-precision integer cents"
+        },
+        "overdraftLimitCents": {
+          "type": "integer",
+          "description": "Allowed overdraft in cents (50000 for Current, 0 for Savings)"
+        },
+        "minimumBalanceCents": {
+          "type": "integer",
+          "description": "Required minimum balance in cents (10000 for Savings, 0 for Current)"
+        },
+        "interestRateBps": {
+          "type": "integer",
+          "description": "Annual interest rate in basis points (250 = 2.5% for Savings)"
+        },
+        "currency": {
+          "type": "string",
+          "description": "ISO currency code",
+          "pattern": "^(USD|EUR|IQD)$"
+        },
+        "status": {
+          "type": "string",
+          "description": "ACTIVE or CLOSED",
+          "pattern": "^(ACTIVE|CLOSED)$"
+        },
+        "createdAt": {
+          "type": "string",
+          "description": "ISO-8601 UTC creation timestamp"
+        },
+        "updatedAt": {
+          "type": "string",
+          "description": "ISO-8601 UTC last update timestamp"
+        }
+      },
+      "required": [
+        "ownerId",
+        "accountNumber",
+        "accountType",
+        "nickname",
+        "balanceCents",
+        "overdraftLimitCents",
+        "minimumBalanceCents",
+        "interestRateBps",
+        "currency",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Transaction": {
+      "title": "Financial Transaction",
+      "description": "Immutable ledger entry created atomically alongside every balance change.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the account owner",
+          "maxLength": 128
+        },
+        "accountId": {
+          "type": "string",
+          "description": "Primary account document ID",
+          "maxLength": 128
+        },
+        "accountNumber": {
+          "type": "string",
+          "description": "Customer-facing account number",
+          "maxLength": 32
+        },
+        "counterpartyAccountId": {
+          "type": "string",
+          "description": "Optional counterparty account document ID for transfers",
+          "maxLength": 128
+        },
+        "counterpartyAccountNumber": {
+          "type": "string",
+          "description": "Optional counterparty account number for transfers",
+          "maxLength": 32
+        },
+        "type": {
+          "type": "string",
+          "description": "Ledger operation type",
+          "pattern": "^(DEPOSIT|WITHDRAWAL|TRANSFER_OUT|TRANSFER_IN|FX_EXCHANGE|METALS_SIM|INTEREST)$"
+        },
+        "amountCents": {
+          "type": "integer",
+          "description": "Positive transaction amount in cents"
+        },
+        "balanceAfterCents": {
+          "type": "integer",
+          "description": "Account balance in cents immediately after this transaction"
+        },
+        "currency": {
+          "type": "string",
+          "description": "ISO currency code",
+          "pattern": "^(USD|EUR|IQD)$"
+        },
+        "description": {
+          "type": "string",
+          "description": "Human-readable transaction summary",
+          "maxLength": 200
+        },
+        "reference": {
+          "type": "string",
+          "description": "Unique tracking reference",
+          "maxLength": 64
+        },
+        "idempotencyKey": {
+          "type": "string",
+          "description": "Client-supplied idempotency identifier",
+          "maxLength": 128
+        },
+        "status": {
+          "type": "string",
+          "description": "COMPLETED, PENDING, or FAILED",
+          "pattern": "^(COMPLETED|PENDING|FAILED)$"
+        },
+        "createdAt": {
+          "type": "string",
+          "description": "ISO-8601 UTC timestamp"
+        }
+      },
+      "required": [
+        "ownerId",
+        "accountId",
+        "accountNumber",
+        "type",
+        "amountCents",
+        "balanceAfterCents",
+        "currency",
+        "description",
+        "reference",
+        "status",
+        "createdAt"
+      ]
+    },
+    "FxQuote": {
+      "title": "Currency Exchange Quote",
+      "description": "Time-limited indicative FX quote showing rate, fee, and expiry before confirmation.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "sourceAccountId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "fromCurrency": {
+          "type": "string",
+          "pattern": "^(USD|EUR|IQD)$"
+        },
+        "toCurrency": {
+          "type": "string",
+          "pattern": "^(USD|EUR|IQD)$"
+        },
+        "rate": {
+          "type": "number"
+        },
+        "feePercent": {
+          "type": "number"
+        },
+        "sourceAmountCents": {
+          "type": "integer"
+        },
+        "feeCents": {
+          "type": "integer"
+        },
+        "targetAmountMinor": {
+          "type": "integer"
+        },
+        "expiresAt": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string",
+          "pattern": "^(QUOTED|EXECUTED|EXPIRED)$"
+        },
+        "createdAt": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ownerId",
+        "sourceAccountId",
+        "fromCurrency",
+        "toCurrency",
+        "rate",
+        "feePercent",
+        "sourceAmountCents",
+        "feeCents",
+        "targetAmountMinor",
+        "expiresAt",
+        "status",
+        "createdAt"
+      ]
+    },
+    "MetalHolding": {
+      "title": "Simulated Metal Holding",
+      "description": "Clearly labeled simulated Gold or Silver holdings for academic prototype tracking.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "metalType": {
+          "type": "string",
+          "pattern": "^(GOLD_24K|SILVER_999)$"
+        },
+        "unit": {
+          "type": "string",
+          "pattern": "^(GRAM|OUNCE)$"
+        },
+        "quantity": {
+          "type": "number"
+        },
+        "avgPricePerUnitCents": {
+          "type": "integer"
+        },
+        "simulated": {
+          "type": "boolean"
+        },
+        "updatedAt": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ownerId",
+        "metalType",
+        "unit",
+        "quantity",
+        "avgPricePerUnitCents",
+        "simulated",
+        "updatedAt"
+      ]
+    },
+    "AuditLog": {
+      "title": "Audit Log Entry",
+      "description": "Append-only security and financial audit trail.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "actorEmail": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "eventType": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "outcome": {
+          "type": "string",
+          "pattern": "^(SUCCESS|REJECTED|ERROR)$"
+        },
+        "correlationId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "relatedReference": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "details": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "createdAt": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ownerId",
+        "eventType",
+        "outcome",
+        "correlationId",
+        "createdAt"
+      ]
+    },
+    "IdempotencyKey": {
+      "title": "Idempotency Record",
+      "description": "Server-only record preventing duplicate processing of retried financial requests.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "operation": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "status": {
+          "type": "string",
+          "pattern": "^(COMPLETED)$"
+        },
+        "responsePayload": {
+          "type": "object"
+        },
+        "createdAt": {
+          "type": "string"
+        }
+      },
+      "required": ["ownerId", "operation", "status", "responsePayload", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/accounts/{accountId}": {
+      "schema": "Account",
+      "description": "Customer Current and Savings accounts (owner read, server-only write)"
+    },
+    "/transactions/{transactionId}": {
+      "schema": "Transaction",
+      "description": "Immutable financial ledger entries (owner read, server-only write)"
+    },
+    "/fxQuotes/{quoteId}": {
+      "schema": "FxQuote",
+      "description": "Time-limited currency exchange quotes (owner read, server-only write)"
+    },
+    "/metalHoldings/{holdingId}": {
+      "schema": "MetalHolding",
+      "description": "Simulated Gold/Silver holdings (owner read, server-only write)"
+    },
+    "/auditLogs/{auditId}": {
+      "schema": "AuditLog",
+      "description": "Append-only security and transaction audit trail (owner read, server-only write)"
+    },
+    "/idempotencyKeys/{keyId}": {
+      "schema": "IdempotencyKey",
+      "description": "Server-only idempotency store (no direct client access)"
+    }
+  }
+}
