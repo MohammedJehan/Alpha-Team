@@ -1,0 +1,6 @@
+{
+  "projects": {
+    "default": "disco-pillar-bskhn",
+    "production": "disco-pillar-bskhn"
+  }
+}
