@@ -1,0 +1,62 @@
+rules_version = '2';
+
+// Assumed Data Model:
+// - Collection accounts (ID: auto) -> fields: ownerId: string (required, immutable, <= 128), accountNumber: string, accountType: string (CURRENT|SAVINGS), nickname: string (<= 60), balanceCents: int, overdraftLimitCents: int, minimumBalanceCents: int, interestRateBps: int, currency: string, status: string, createdAt: string, updatedAt: string
+// - Collection transactions (ID: auto) -> fields: ownerId: string (required, immutable, <= 128), accountId: string, accountNumber: string, type: string, amountCents: int, balanceAfterCents: int, currency: string, description: string, reference: string, status: string, createdAt: string
+// - Collection fxQuotes (ID: auto) -> fields: ownerId: string (required, immutable, <= 128), sourceAccountId: string, fromCurrency: string, toCurrency: string, rate: number, feePercent: number, sourceAmountCents: int, feeCents: int, targetAmountMinor: int, expiresAt: string, status: string, createdAt: string
+// - Collection metalHoldings (ID: {ownerId}_{metalType}_{unit}) -> fields: ownerId: string (required, immutable, <= 128), metalType: string, unit: string, quantity: number, avgPricePerUnitCents: int, simulated: bool, updatedAt: string
+// - Collection auditLogs (ID: auto) -> fields: ownerId: string (required, immutable, <= 128), actorEmail: string, eventType: string, outcome: string, correlationId: string, relatedReference: string, details: string, createdAt: string
+// - Collection idempotencyKeys (ID: sha256) -> server-only duplicate-request protection records
+//
+// Access Matrix:
+// - accounts: get/list -> authenticated owner only (resource.data.ownerId == request.auth.uid); create/update/delete -> server only via Admin SDK (deny all client writes)
+// - transactions: get/list -> authenticated owner only (resource.data.ownerId == request.auth.uid); create/update/delete -> server only (immutable ledger)
+// - fxQuotes: get/list -> authenticated owner only (resource.data.ownerId == request.auth.uid); create/update/delete -> server only
+// - metalHoldings: get/list -> authenticated owner only (resource.data.ownerId == request.auth.uid); create/update/delete -> server only
+// - auditLogs: get/list -> authenticated owner only (resource.data.ownerId == request.auth.uid); create/update/delete -> server only (append-only immutable audit trail)
+// - idempotencyKeys: read/write -> server only (deny all client access)
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isDocumentOwner() {
+      return isAuthenticated() && resource.data.ownerId == request.auth.uid;
+    }
+
+    match /accounts/{accountId} {
+      allow get, list: if isDocumentOwner();
+      allow create, update, delete: if false;
+    }
+
+    match /transactions/{transactionId} {
+      allow get, list: if isDocumentOwner();
+      allow create, update, delete: if false;
+    }
+
+    match /fxQuotes/{quoteId} {
+      allow get, list: if isDocumentOwner();
+      allow create, update, delete: if false;
+    }
+
+    match /metalHoldings/{holdingId} {
+      allow get, list: if isDocumentOwner();
+      allow create, update, delete: if false;
+    }
+
+    match /auditLogs/{auditId} {
+      allow get, list: if isDocumentOwner();
+      allow create, update, delete: if false;
+    }
+
+    match /idempotencyKeys/{keyId} {
+      allow read, write: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
