@@ -1,0 +1,64 @@
+import { adminAuth } from '../db/firestoreClient.js';
+import { DomainError } from '../db/unitOfWork.js';
+import { recordAuditEvent } from './auditLogger.js';
+
+/**
+ * Verifies the Firebase ID token from the Authorization header via Firebase Admin SDK.
+ * Rejects missing, expired, unsigned, or revoked tokens.
+ */
+export async function requireAuth(req, res, next) {
+  const authHeader = req.headers.authorization || '';
+  if (!authHeader.startsWith('Bearer ')) {
+    return res.status(401).json({
+      error: 'UNAUTHORIZED',
+      message: 'You have been signed out. Please log in again.',
+    });
+  }
+
+  const idToken = authHeader.slice(7).trim();
+  if (!idToken) {
+    return res.status(401).json({
+      error: 'UNAUTHORIZED',
+      message: 'You have been signed out. Please log in again.',
+    });
+  }
+
+  try {
+    const decoded = await adminAuth.verifyIdToken(idToken, true);
+    req.user = {
+      uid: decoded.uid,
+      email: decoded.email || '',
+      emailVerified: Boolean(decoded.email_verified),
+      name: decoded.name || decoded.email || 'Bank Customer',
+      picture: decoded.picture || '',
+      role: 'CUSTOMER',
+    };
+    return next();
+  } catch (_err) {
+    await recordAuditEvent({
+      ownerId: 'UNAUTHENTICATED',
+      eventType: 'AUTH_TOKEN_REJECTED',
+      outcome: 'REJECTED',
+      correlationId: req.correlationId,
+      details: 'Invalid or expired authentication token presented to protected endpoint.',
+    });
+    return res.status(401).json({
+      error: 'SESSION_EXPIRED',
+      message: 'You have been signed out. Please log in again.',
+    });
+  }
+}
+
+/**
+ * Server-side RBAC and resource ownership check.
+ * Uses a neutral error message so unauthorized account IDs cannot be probed.
+ */
+export function assertAccountOwnership(account, uid) {
+  if (!account || account.ownerId !== uid) {
+    throw new DomainError(
+      'ACCOUNT_UNAVAILABLE',
+      'This account is not available for transactions.',
+      403
+    );
+  }
+}
