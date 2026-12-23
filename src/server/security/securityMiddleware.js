@@ -35,8 +35,8 @@ export const corsMiddleware = cors({
     if (!origin) return callback(null, true);
     const allowed =
       /^https?:\/\/localhost(:\d+)?$/.test(origin) ||
-      /^https:\/\/[a-z0-9-]+\.run\.app$/.test(origin) ||
-      /^https:\/\/[a-z0-9-]+\.cloud\.run$/.test(origin);
+      /^https:\/\/([a-z0-9-]+\.)+run\.app$/.test(origin) ||
+      /^https:\/\/([a-z0-9-]+\.)+cloud\.run$/.test(origin);
     if (allowed) return callback(null, true);
     return callback(new Error('Origin not allowed by CORS policy'));
   },
