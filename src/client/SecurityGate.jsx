@@ -28,6 +28,7 @@ function formatSecretGroups(secret) {
 export default function SecurityGate({ user, security, onVerified, onStatusUpdate, onSignOut }) {
   const [enrollment, setEnrollment] = useState(null);
   const [qrDataUrl, setQrDataUrl] = useState('');
+  const [refreshNonce, setRefreshNonce] = useState(0);
   const [code, setCode] = useState('');
   const [loading, setLoading] = useState(false);
   const [startingEnroll, setStartingEnroll] = useState(false);
@@ -44,32 +45,40 @@ export default function SecurityGate({ user, security, onVerified, onStatusUpdat
 
   // Automatically start TOTP enrollment when customer has not enrolled yet
   useEffect(() => {
-    if (security?.state !== 'ENROLLMENT_REQUIRED' || enrollment || startingEnroll) return;
-    let active = true;
+    if (security?.state !== 'ENROLLMENT_REQUIRED') return undefined;
+    let cancelled = false;
     setStartingEnroll(true);
     setError('');
+    setEnrollment(null);
+    setQrDataUrl('');
+
     bankingApi
       .startMfaEnrollment()
       .then(async (res) => {
-        if (!active) return;
+        if (cancelled) return;
         setEnrollment(res.enrollment);
-        const dataUrl = await QRCode.toDataURL(res.enrollment.otpauthUri, {
-          width: 220,
-          margin: 2,
-          color: { dark: '#1F3A5F', light: '#FFFFFF' },
-        });
-        if (active) setQrDataUrl(dataUrl);
+        try {
+          const dataUrl = await QRCode.toDataURL(res.enrollment.otpauthUri, {
+            width: 220,
+            margin: 2,
+            color: { dark: '#1F3A5F', light: '#FFFFFF' },
+          });
+          if (!cancelled) setQrDataUrl(dataUrl);
+        } catch (qrErr) {
+          console.error('QR render fallback:', qrErr);
+        }
       })
       .catch((err) => {
-        if (active) setError(err.message);
+        if (!cancelled) setError(err.message);
       })
       .finally(() => {
-        if (active) setStartingEnroll(false);
+        if (!cancelled) setStartingEnroll(false);
       });
+
     return () => {
-      active = false;
+      cancelled = true;
     };
-  }, [security?.state, enrollment, startingEnroll]);
+  }, [security?.state, refreshNonce]);
 
   async function handleCopySecret() {
     if (!enrollment?.secretBase32) return;
@@ -82,11 +91,10 @@ export default function SecurityGate({ user, security, onVerified, onStatusUpdat
     }
   }
 
-  async function handleRefreshEnrollment() {
-    setEnrollment(null);
-    setQrDataUrl('');
+  function handleRefreshEnrollment() {
     setCode('');
     setError('');
+    setRefreshNonce((n) => n + 1);
   }
 
   async function handleSubmitCode(e) {
