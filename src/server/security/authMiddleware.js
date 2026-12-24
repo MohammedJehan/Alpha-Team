@@ -24,7 +24,7 @@ export async function requireAuth(req, res, next) {
   }
 
   try {
-    const decoded = await adminAuth.verifyIdToken(idToken, true);
+    const decoded = await adminAuth.verifyIdToken(idToken);
     req.user = {
       uid: decoded.uid,
       email: decoded.email || '',
@@ -34,7 +34,8 @@ export async function requireAuth(req, res, next) {
       role: 'CUSTOMER',
     };
     return next();
-  } catch (_err) {
+  } catch (err) {
+    console.error('[AuthMiddleware] verifyIdToken failed:', err?.code || err?.message || err);
     await recordAuditEvent({
       ownerId: 'UNAUTHENTICATED',
       eventType: 'AUTH_TOKEN_REJECTED',
