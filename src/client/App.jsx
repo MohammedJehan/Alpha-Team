@@ -22,6 +22,7 @@ import {
   ExternalLink,
   ArrowLeft,
   Lock,
+  Clock,
 } from 'lucide-react';
 import {
   auth,
@@ -41,9 +42,17 @@ import {
   formatDateTime,
   createIdempotencyKey,
 } from './api.js';
+import SecurityGate from './SecurityGate.jsx';
 
 function sortDesc(list, field = 'createdAt') {
   return [...list].sort((a, b) => String(b[field] || '').localeCompare(String(a[field] || '')));
+}
+
+function formatMinutesSeconds(ms) {
+  const sec = Math.max(0, Math.ceil(ms / 1000));
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${m}m ${String(s).padStart(2, '0')}s`;
 }
 
 export default function App() {
@@ -53,12 +62,18 @@ export default function App() {
   const [showOpenInBrowser, setShowOpenInBrowser] = useState(() => isEmbeddedPreview());
   const [signingIn, setSigningIn] = useState(false);
 
+  // Server-enforced 2FA / MFA & session security status
+  const [security, setSecurity] = useState(null);
+  const [securityLoading, setSecurityLoading] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [extendingSession, setExtendingSession] = useState(false);
+
   // Navigation state
   const [activeView, setActiveView] = useState('dashboard');
   const [selectedAccountId, setSelectedAccountId] = useState('');
   const [resultBanner, setResultBanner] = useState(null);
 
-  // Live customer data from Firestore (owner-scoped real-time subscriptions)
+  // Live customer data from Firestore (owner-scoped + MFA-gated real-time subscriptions)
   const [accounts, setAccounts] = useState([]);
   const [transactions, setTransactions] = useState([]);
   const [metalHoldings, setMetalHoldings] = useState([]);
@@ -83,22 +98,17 @@ export default function App() {
     bankingApi.getMetalPrices().then(setMetalPrices).catch(() => {});
   }, []);
 
-  // Track authentication and attach owner-scoped Firestore listeners only while signed in
+  // Track Factor 1 (Firebase Auth) and fetch Factor 2 (Server MFA/Lockout Status)
   useEffect(() => {
-    let unsubs = [];
-
-    const clearListeners = () => {
-      unsubs.forEach((fn) => fn());
-      unsubs = [];
-    };
-
-    const unsubAuth = onAuthStateChanged(auth, (currentUser) => {
-      clearListeners();
+    let active = true;
+    const unsubAuth = onAuthStateChanged(auth, async (currentUser) => {
       setUser(currentUser);
       setAuthReady(true);
       setDataError('');
 
       if (!currentUser) {
+        setSecurity(null);
+        setSecurityLoading(false);
         setAccounts([]);
         setTransactions([]);
         setMetalHoldings([]);
@@ -107,39 +117,85 @@ export default function App() {
         return;
       }
 
-      setDataLoading(true);
-      const uid = currentUser.uid;
-
-      const subscribe = (colName, setter, sortField = 'createdAt') => {
-        const q = query(collection(db, colName), where('ownerId', '==', uid));
-        return onSnapshot(
-          q,
-          (snap) => {
-            const items = snap.docs.map((doc) => ({ id: doc.id, ...doc.data() }));
-            setter(sortField ? sortDesc(items, sortField) : items);
-            if (colName === 'accounts') setDataLoading(false);
-          },
-          (err) => {
-            handleFirestoreError(err, OperationType.LIST, colName);
-            setDataError('Unable to load live account data right now. Please try again.');
-            setDataLoading(false);
-          }
-        );
-      };
-
-      unsubs = [
-        subscribe('accounts', setAccounts, 'createdAt'),
-        subscribe('transactions', setTransactions, 'createdAt'),
-        subscribe('metalHoldings', setMetalHoldings, 'updatedAt'),
-        subscribe('auditLogs', setAuditLogs, 'createdAt'),
-      ];
+      setSecurityLoading(true);
+      try {
+        const res = await bankingApi.getSecurityStatus();
+        if (active) setSecurity(res.security);
+      } catch (err) {
+        if (active) {
+          setAuthError(err.message);
+          setSecurity(null);
+        }
+      } finally {
+        if (active) setSecurityLoading(false);
+      }
     });
 
     return () => {
-      clearListeners();
+      active = false;
       unsubAuth();
     };
   }, []);
+
+  // Attach owner-scoped Firestore listeners ONLY after BOTH Factor 1 AND Factor 2 (MFA) pass
+  useEffect(() => {
+    if (!user || security?.state !== 'VERIFIED') {
+      setAccounts([]);
+      setTransactions([]);
+      setMetalHoldings([]);
+      setAuditLogs([]);
+      setDataLoading(false);
+      return undefined;
+    }
+
+    setDataLoading(true);
+    setDataError('');
+    const uid = user.uid;
+
+    const subscribe = (colName, setter, sortField = 'createdAt') => {
+      const q = query(collection(db, colName), where('ownerId', '==', uid));
+      return onSnapshot(
+        q,
+        (snap) => {
+          const items = snap.docs.map((doc) => ({ id: doc.id, ...doc.data() }));
+          setter(sortField ? sortDesc(items, sortField) : items);
+          if (colName === 'accounts') setDataLoading(false);
+        },
+        (err) => {
+          handleFirestoreError(err, OperationType.LIST, colName);
+          setDataError('Session verification refreshed or expired. Please reload or verify 2FA.');
+          setDataLoading(false);
+        }
+      );
+    };
+
+    const unsubs = [
+      subscribe('accounts', setAccounts, 'createdAt'),
+      subscribe('transactions', setTransactions, 'createdAt'),
+      subscribe('metalHoldings', setMetalHoldings, 'updatedAt'),
+      subscribe('auditLogs', setAuditLogs, 'createdAt'),
+    ];
+
+    return () => {
+      unsubs.forEach((fn) => fn());
+    };
+  }, [user, security?.state]);
+
+  // Live 15-minute session inactivity timer while verified
+  useEffect(() => {
+    if (!user || security?.state !== 'VERIFIED' || !security?.sessionExpiresAtMs) {
+      return undefined;
+    }
+    const timer = setInterval(() => {
+      const now = Date.now();
+      setNowMs(now);
+      if (now >= security.sessionExpiresAtMs) {
+        clearInterval(timer);
+        handleSignOut('You have been signed out due to 15 minutes of inactivity. Please log in again.');
+      }
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [user, security?.state, security?.sessionExpiresAtMs]);
 
   const selectedAccount = useMemo(
     () => accounts.find((a) => a.id === selectedAccountId) || accounts[0] || null,
@@ -150,6 +206,14 @@ export default function App() {
     () => accounts.reduce((sum, acc) => sum + (acc.balanceCents || 0), 0),
     [accounts]
   );
+
+  const sessionRemainingMs =
+    security?.state === 'VERIFIED' && security?.sessionExpiresAtMs
+      ? Math.max(0, security.sessionExpiresAtMs - nowMs)
+      : null;
+
+  const showTimeoutWarning =
+    sessionRemainingMs !== null && sessionRemainingMs > 0 && sessionRemainingMs <= 2 * 60 * 1000;
 
   async function handleGoogleSignIn(afterView = null) {
     setAuthError('');
@@ -179,11 +243,57 @@ export default function App() {
     }
   }
 
-  async function handleSignOut() {
-    await signOutCustomer();
-    setActiveView('dashboard');
-    setSelectedAccountId('');
-    setResultBanner(null);
+  async function handleSignOut(noticeMessage = '') {
+    try {
+      if (auth.currentUser) {
+        await bankingApi.revokeSession().catch(() => {});
+      }
+    } finally {
+      await signOutCustomer();
+      setSecurity(null);
+      setActiveView('dashboard');
+      setSelectedAccountId('');
+      setResultBanner(
+        noticeMessage
+          ? { type: 'error', title: 'Session Ended', message: noticeMessage }
+          : null
+      );
+    }
+  }
+
+  async function handleExtendSession() {
+    setExtendingSession(true);
+    try {
+      const res = await bankingApi.sendHeartbeat();
+      setSecurity(res.security);
+      setNowMs(Date.now());
+    } catch {
+      await handleSignOut('Your session has expired. Please log in again.');
+    } finally {
+      setExtendingSession(false);
+    }
+  }
+
+  function handleSecurityGateError(err) {
+    if (err?.code === 'ACCOUNT_LOCKED' || err?.status === 423) {
+      setSecurity((prev) => ({
+        ...(prev || {}),
+        state: 'LOCKED',
+        lockedUntil: err.lockedUntil || new Date(Date.now() + 15 * 60 * 1000).toISOString(),
+        lockedUntilMs: err.lockedUntil
+          ? new Date(err.lockedUntil).getTime()
+          : Date.now() + 15 * 60 * 1000,
+      }));
+      return true;
+    }
+    if (err?.code === 'MFA_REQUIRED' || err?.code === 'MFA_ENROLLMENT_REQUIRED') {
+      setSecurity((prev) => ({
+        ...(prev || {}),
+        state: err.code === 'MFA_ENROLLMENT_REQUIRED' ? 'ENROLLMENT_REQUIRED' : 'MFA_REQUIRED',
+      }));
+      return true;
+    }
+    return false;
   }
 
   function navigateTo(view, accountId = null) {
@@ -192,6 +302,8 @@ export default function App() {
     setActiveView(view);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
+
+  const isFullyVerified = Boolean(user && security?.state === 'VERIFIED');
 
   return (
     <div>
@@ -212,11 +324,16 @@ export default function App() {
           <div className="topbar-right">
             {user ? (
               <>
+                {isFullyVerified && sessionRemainingMs !== null && (
+                  <span className="security-pill-verified tabular" title="Two-Factor Verified Session">
+                    <ShieldCheck size={15} aria-hidden="true" />
+                    <span>2FA Verified • {Math.ceil(sessionRemainingMs / 60000)}m</span>
+                  </span>
+                )}
                 <span className="user-pill">
-                  <ShieldCheck size={16} aria-hidden="true" />
                   <span>{user.displayName || user.email}</span>
                 </span>
-                <button type="button" className="btn btn-secondary" onClick={handleSignOut}>
+                <button type="button" className="btn btn-secondary" onClick={() => handleSignOut()}>
                   <LogOut size={16} aria-hidden="true" />
                   <span>Sign out</span>
                 </button>
@@ -236,7 +353,7 @@ export default function App() {
         </div>
       </header>
 
-      {user && (
+      {isFullyVerified && (
         <nav className="nav-bar" aria-label="Primary banking navigation">
           <div className="nav-bar-inner">
             <button
@@ -290,6 +407,26 @@ export default function App() {
       )}
 
       <main className="container">
+        {showTimeoutWarning && (
+          <div className="alert alert-warning" role="alert" aria-live="polite">
+            <Clock size={18} aria-hidden="true" />
+            <div style={{ flex: 1 }}>
+              <strong>Session expiring soon:</strong> Your protected banking session will sign out in{' '}
+              <span className="tabular">{formatMinutesSeconds(sessionRemainingMs)}</span> due to
+              inactivity.
+            </div>
+            <button
+              type="button"
+              className="btn btn-primary"
+              style={{ minHeight: 36, padding: '6px 12px' }}
+              disabled={extendingSession}
+              onClick={handleExtendSession}
+            >
+              <span>{extendingSession ? 'Extending...' : 'Stay signed in'}</span>
+            </button>
+          </div>
+        )}
+
         {authError && (
           <div className="alert alert-error" role="alert">
             <AlertTriangle size={18} aria-hidden="true" />
@@ -347,7 +484,7 @@ export default function App() {
           </div>
         )}
 
-        {!authReady ? (
+        {!authReady || (user && securityLoading) ? (
           <div className="grid-2">
             <div className="skeleton" />
             <div className="skeleton" />
@@ -359,6 +496,23 @@ export default function App() {
             signingIn={signingIn}
             showOpenInBrowser={showOpenInBrowser}
             onSignIn={handleGoogleSignIn}
+          />
+        ) : !isFullyVerified ? (
+          <SecurityGate
+            user={user}
+            security={security || { state: 'MFA_REQUIRED' }}
+            onVerified={(nextSecurity) => {
+              setSecurity(nextSecurity);
+              setNowMs(Date.now());
+              setResultBanner({
+                type: 'success',
+                title: 'Two-factor verification complete',
+                message:
+                  'Your banking session is verified and protected (15-minute inactivity timeout active).',
+              });
+            }}
+            onStatusUpdate={(nextSecurity) => setSecurity(nextSecurity)}
+            onSignOut={() => handleSignOut()}
           />
         ) : (
           <>
@@ -378,6 +532,7 @@ export default function App() {
             {activeView === 'create-account' && (
               <CreateAccountView
                 onBack={() => navigateTo('dashboard')}
+                onSecurityError={handleSecurityGateError}
                 onSuccess={(created) => {
                   setSelectedAccountId(created.id);
                   setActiveView('account-details');
@@ -406,7 +561,9 @@ export default function App() {
                 mode="deposit"
                 account={selectedAccount}
                 accounts={accounts}
+                security={security}
                 onSelectAccount={setSelectedAccountId}
+                onSecurityError={handleSecurityGateError}
                 onBack={() =>
                   navigateTo(selectedAccount ? 'account-details' : 'dashboard', selectedAccount?.id)
                 }
@@ -427,7 +584,9 @@ export default function App() {
                 mode="withdraw"
                 account={selectedAccount}
                 accounts={accounts}
+                security={security}
                 onSelectAccount={setSelectedAccountId}
+                onSecurityError={handleSecurityGateError}
                 onBack={() =>
                   navigateTo(selectedAccount ? 'account-details' : 'dashboard', selectedAccount?.id)
                 }
@@ -446,7 +605,9 @@ export default function App() {
             {activeView === 'transfer' && (
               <TransferView
                 accounts={accounts}
+                security={security}
                 initialFromId={selectedAccount?.id || ''}
+                onSecurityError={handleSecurityGateError}
                 onBack={() => navigateTo('dashboard')}
                 onCompleted={(res) => {
                   setActiveView('dashboard');
@@ -463,7 +624,9 @@ export default function App() {
             {activeView === 'fx' && (
               <FxExchangeView
                 accounts={accounts}
+                security={security}
                 fxTable={fxTable}
+                onSecurityError={handleSecurityGateError}
                 onCompleted={(res) => {
                   setResultBanner({
                     type: 'success',
@@ -480,6 +643,7 @@ export default function App() {
                 accounts={accounts}
                 metalPrices={metalPrices}
                 holdings={metalHoldings}
+                onSecurityError={handleSecurityGateError}
                 onCompleted={(res) => {
                   setResultBanner({
                     type: 'success',
@@ -503,7 +667,7 @@ export default function App() {
       </main>
 
       <footer className="footer">
-        SecureBank Online Banking • Alpha-Team (SCMP 401) • Protected sessions &amp; atomic transaction ledger
+        SecureBank Online Banking • Alpha-Team (SCMP 401) • Two-factor verified sessions &amp; atomic transaction ledger
       </footer>
     </div>
   );
@@ -548,7 +712,7 @@ function PublicWorkspace({ fxTable, metalPrices, signingIn, showOpenInBrowser, o
             disabled={signingIn}
           >
             <ShieldCheck size={18} aria-hidden="true" />
-            <span>{signingIn ? 'Signing in...' : 'Sign in with Google to Access Your Accounts'}</span>
+            <span>{signingIn ? 'Signing in...' : 'Sign in with Google (2FA Protected)'}</span>
           </button>
           <button
             type="button"
@@ -573,7 +737,10 @@ function PublicWorkspace({ fxTable, metalPrices, signingIn, showOpenInBrowser, o
         </div>
         <div className="trust-note">
           <Lock size={15} aria-hidden="true" />
-          <span>Protected sessions, explicit transaction confirmation, and immutable audit logging.</span>
+          <span>
+            Mandatory Authenticator App 2FA, 15-minute lockout after 3 failed attempts, step-up
+            verification, and immutable audit logging.
+          </span>
         </div>
       </section>
 
@@ -824,7 +991,7 @@ function DashboardView({
 /* ===========================
    S5: Create Account
    =========================== */
-function CreateAccountView({ onBack, onSuccess }) {
+function CreateAccountView({ onBack, onSecurityError, onSuccess }) {
   const [accountType, setAccountType] = useState('CURRENT');
   const [nickname, setNickname] = useState('');
   const [initialDeposit, setInitialDeposit] = useState('250');
@@ -855,7 +1022,7 @@ function CreateAccountView({ onBack, onSuccess }) {
       });
       onSuccess(res.account);
     } catch (err) {
-      setError(err.message);
+      if (!onSecurityError(err)) setError(err.message);
     } finally {
       setSubmitting(false);
     }
@@ -1084,20 +1251,30 @@ function AccountDetailsView({ account, transactions, onBack, onDeposit, onWithdr
 }
 
 /* ===========================
-   S7 & S8: Deposit & Withdraw (with Review & Confirm)
+   S7 & S8: Deposit & Withdraw (with Review, Confirm & SR-1.6 Step-Up)
    =========================== */
-function MoneyActionView({ mode, account, accounts, onSelectAccount, onBack, onCompleted }) {
+function MoneyActionView({
+  mode,
+  account,
+  accounts,
+  security,
+  onSelectAccount,
+  onSecurityError,
+  onBack,
+  onCompleted,
+}) {
   const isDeposit = mode === 'deposit';
   const [amountInput, setAmountInput] = useState('');
   const [description, setDescription] = useState('');
   const [step, setStep] = useState('form');
+  const [needsStepUp, setNeedsStepUp] = useState(false);
+  const [mfaCode, setMfaCode] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [idemKey, setIdemKey] = useState(() => createIdempotencyKey(mode));
 
   const amountCents = parseDollarsToCents(amountInput);
 
-  // Live client-side rule preview (server remains authoritative)
   let liveRuleError = '';
   if (amountInput.trim() !== '' && amountCents === null) {
     liveRuleError = 'Enter an amount greater than $0.';
@@ -1123,24 +1300,27 @@ function MoneyActionView({ mode, account, accounts, onSelectAccount, onBack, onC
   function handleReview(e) {
     e.preventDefault();
     setError('');
-    if (!account) {
-      setError('Please select an active account.');
-      return;
-    }
-    if (!amountCents) {
-      setError('Enter an amount greater than $0.');
-      return;
-    }
-    if (liveRuleError) {
-      setError(liveRuleError);
-      return;
-    }
+    if (!account) return setError('Please select an active account.');
+    if (!amountCents) return setError('Enter an amount greater than $0.');
+    if (liveRuleError) return setError(liveRuleError);
+
     setIdemKey(createIdempotencyKey(mode));
+    const freshStepUpExpired =
+      !isDeposit &&
+      Number(security?.stepUpFreshUntilMs || 0) > 0 &&
+      Date.now() > Number(security.stepUpFreshUntilMs);
+    setNeedsStepUp(freshStepUpExpired);
+    setMfaCode('');
     setStep('confirm');
   }
 
   async function handleConfirm() {
     setError('');
+    if (needsStepUp && !/^\d{6}$/.test(mfaCode)) {
+      setError('Enter a fresh 6-digit authenticator code to authorize this withdrawal.');
+      return;
+    }
+
     setSubmitting(true);
     try {
       const payload = {
@@ -1150,11 +1330,18 @@ function MoneyActionView({ mode, account, accounts, onSelectAccount, onBack, onC
       };
       const res = isDeposit
         ? await bankingApi.deposit(payload, idemKey)
-        : await bankingApi.withdraw(payload, idemKey);
+        : await bankingApi.withdraw(payload, idemKey, mfaCode);
       onCompleted(res);
     } catch (err) {
-      setError(err.message);
-      setStep('form');
+      if (err.code === 'STEP_UP_MFA_REQUIRED') {
+        setNeedsStepUp(true);
+        setError(err.message);
+      } else if (!onSecurityError(err)) {
+        setError(err.message);
+        if (err.code !== 'INVALID_MFA_CODE' && err.code !== 'TOTP_REPLAY') {
+          setStep('form');
+        }
+      }
     } finally {
       setSubmitting(false);
     }
@@ -1280,11 +1467,29 @@ function MoneyActionView({ mode, account, accounts, onSelectAccount, onBack, onC
               </div>
             </div>
 
+            {needsStepUp && (
+              <div className="field" style={{ marginTop: 14 }}>
+                <label htmlFor="withdraw-stepup-code">
+                  Step-Up Security Check: Enter fresh 6-digit authenticator code
+                </label>
+                <input
+                  id="withdraw-stepup-code"
+                  className="input otp-input"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  maxLength={6}
+                  placeholder="000000"
+                  value={mfaCode}
+                  onChange={(e) => setMfaCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                />
+              </div>
+            )}
+
             <div className="btn-row">
               <button
                 type="button"
                 className="btn btn-primary"
-                disabled={submitting}
+                disabled={submitting || (needsStepUp && mfaCode.length !== 6)}
                 onClick={handleConfirm}
               >
                 <CheckCircle2 size={16} aria-hidden="true" />
@@ -1313,9 +1518,9 @@ function MoneyActionView({ mode, account, accounts, onSelectAccount, onBack, onC
 }
 
 /* ===========================
-   Atomic Account Transfer
+   Atomic Account Transfer (with SR-1.6 Step-Up)
    =========================== */
-function TransferView({ accounts, initialFromId, onBack, onCompleted }) {
+function TransferView({ accounts, security, initialFromId, onSecurityError, onBack, onCompleted }) {
   const [fromId, setFromId] = useState(initialFromId || accounts[0]?.id || '');
   const [destMode, setDestMode] = useState(accounts.length > 1 ? 'own' : 'external');
   const [toAccountId, setToAccountId] = useState(
@@ -1325,6 +1530,8 @@ function TransferView({ accounts, initialFromId, onBack, onCompleted }) {
   const [amountInput, setAmountInput] = useState('');
   const [description, setDescription] = useState('');
   const [step, setStep] = useState('form');
+  const [needsStepUp, setNeedsStepUp] = useState(false);
+  const [mfaCode, setMfaCode] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [idemKey, setIdemKey] = useState(() => createIdempotencyKey('trf'));
@@ -1345,11 +1552,21 @@ function TransferView({ accounts, initialFromId, onBack, onCompleted }) {
       return setError('Enter the recipient account number (e.g. SB-CUR-1234-5678).');
     }
     setIdemKey(createIdempotencyKey('trf'));
+    const freshExpired =
+      Number(security?.stepUpFreshUntilMs || 0) > 0 &&
+      Date.now() > Number(security.stepUpFreshUntilMs);
+    setNeedsStepUp(freshExpired);
+    setMfaCode('');
     setStep('confirm');
   }
 
   async function handleConfirm() {
     setError('');
+    if (needsStepUp && !/^\d{6}$/.test(mfaCode)) {
+      setError('Enter a fresh 6-digit authenticator code to authorize this transfer.');
+      return;
+    }
+
     setSubmitting(true);
     try {
       const res = await bankingApi.transfer(
@@ -1361,12 +1578,20 @@ function TransferView({ accounts, initialFromId, onBack, onCompleted }) {
           amountCents,
           description: description.trim() || 'Account transfer',
         },
-        idemKey
+        idemKey,
+        mfaCode
       );
       onCompleted(res);
     } catch (err) {
-      setError(err.message);
-      setStep('form');
+      if (err.code === 'STEP_UP_MFA_REQUIRED') {
+        setNeedsStepUp(true);
+        setError(err.message);
+      } else if (!onSecurityError(err)) {
+        setError(err.message);
+        if (err.code !== 'INVALID_MFA_CODE' && err.code !== 'TOTP_REPLAY') {
+          setStep('form');
+        }
+      }
     } finally {
       setSubmitting(false);
     }
@@ -1535,11 +1760,29 @@ function TransferView({ accounts, initialFromId, onBack, onCompleted }) {
               </div>
             </div>
 
+            {needsStepUp && (
+              <div className="field" style={{ marginTop: 14 }}>
+                <label htmlFor="trf-stepup-code">
+                  Step-Up Security Check: Enter fresh 6-digit authenticator code
+                </label>
+                <input
+                  id="trf-stepup-code"
+                  className="input otp-input"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  maxLength={6}
+                  placeholder="000000"
+                  value={mfaCode}
+                  onChange={(e) => setMfaCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                />
+              </div>
+            )}
+
             <div className="btn-row">
               <button
                 type="button"
                 className="btn btn-primary"
-                disabled={submitting}
+                disabled={submitting || (needsStepUp && mfaCode.length !== 6)}
                 onClick={handleConfirm}
               >
                 <CheckCircle2 size={16} aria-hidden="true" />
@@ -1564,11 +1807,13 @@ function TransferView({ accounts, initialFromId, onBack, onCompleted }) {
 /* ===========================
    SR-4: Currency Exchange
    =========================== */
-function FxExchangeView({ accounts, fxTable, onCompleted }) {
+function FxExchangeView({ accounts, security, fxTable, onSecurityError, onCompleted }) {
   const [accountId, setAccountId] = useState(accounts[0]?.id || '');
   const [toCurrency, setToCurrency] = useState('IQD');
   const [amountInput, setAmountInput] = useState('50');
   const [quote, setQuote] = useState(null);
+  const [needsStepUp, setNeedsStepUp] = useState(false);
+  const [mfaCode, setMfaCode] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [idemKey, setIdemKey] = useState('');
@@ -1595,8 +1840,13 @@ function FxExchangeView({ accounts, fxTable, onCompleted }) {
       });
       setQuote(res.quote);
       setIdemKey(createIdempotencyKey('fx'));
+      setNeedsStepUp(
+        Number(security?.stepUpFreshUntilMs || 0) > 0 &&
+          Date.now() > Number(security.stepUpFreshUntilMs)
+      );
+      setMfaCode('');
     } catch (err) {
-      setError(err.message);
+      if (!onSecurityError(err)) setError(err.message);
     } finally {
       setLoading(false);
     }
@@ -1607,11 +1857,17 @@ function FxExchangeView({ accounts, fxTable, onCompleted }) {
     setError('');
     setLoading(true);
     try {
-      const res = await bankingApi.confirmFxQuote(quote.id, idemKey);
+      const res = await bankingApi.confirmFxQuote(quote.id, idemKey, mfaCode);
       setQuote(null);
+      setMfaCode('');
       onCompleted(res);
     } catch (err) {
-      setError(err.message);
+      if (err.code === 'STEP_UP_MFA_REQUIRED') {
+        setNeedsStepUp(true);
+        setError(err.message);
+      } else if (!onSecurityError(err)) {
+        setError(err.message);
+      }
     } finally {
       setLoading(false);
     }
@@ -1721,11 +1977,30 @@ function FxExchangeView({ accounts, fxTable, onCompleted }) {
               <span>Quote expires at</span>
               <span className="small tabular">{formatDateTime(quote.expiresAt)}</span>
             </div>
+
+            {needsStepUp && (
+              <div className="field" style={{ marginTop: 12 }}>
+                <label htmlFor="fx-stepup-code">
+                  Step-Up Security Check: Fresh 6-digit authenticator code
+                </label>
+                <input
+                  id="fx-stepup-code"
+                  className="input otp-input"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  maxLength={6}
+                  placeholder="000000"
+                  value={mfaCode}
+                  onChange={(e) => setMfaCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                />
+              </div>
+            )}
+
             <div className="btn-row">
               <button
                 type="button"
                 className="btn btn-primary"
-                disabled={loading}
+                disabled={loading || (needsStepUp && mfaCode.length !== 6)}
                 onClick={handleConfirmQuote}
               >
                 <CheckCircle2 size={16} aria-hidden="true" />
@@ -1773,7 +2048,7 @@ function FxExchangeView({ accounts, fxTable, onCompleted }) {
 /* ===========================
    SR-5: Simulated Gold & Silver
    =========================== */
-function SimulatedMetalsView({ accounts, metalPrices, holdings, onCompleted }) {
+function SimulatedMetalsView({ accounts, metalPrices, holdings, onSecurityError, onCompleted }) {
   const [accountId, setAccountId] = useState(accounts[0]?.id || '');
   const [metalType, setMetalType] = useState('GOLD_24K');
   const [unit, setUnit] = useState('GRAM');
@@ -1808,7 +2083,7 @@ function SimulatedMetalsView({ accounts, metalPrices, holdings, onCompleted }) {
       );
       onCompleted(res);
     } catch (err) {
-      setError(err.message);
+      if (!onSecurityError(err)) setError(err.message);
     } finally {
       setSubmitting(false);
     }
@@ -2030,7 +2305,7 @@ function StatementsAndAuditView({ accounts, transactions, auditLogs }) {
       <div className="card">
         <h2 className="section-title">Security &amp; Activity Audit Log</h2>
         <p className="small muted" style={{ marginBottom: 14 }}>
-          Append-only record of sensitive account, balance inquiry, and monetary actions.
+          Append-only record of sensitive account, authentication, balance inquiry, and monetary actions.
         </p>
         {auditLogs.length === 0 ? (
           <p className="muted">No audit events recorded yet.</p>

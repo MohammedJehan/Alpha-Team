@@ -14,11 +14,20 @@ import { assertAccountOwnership } from '../src/server/security/authMiddleware.js
 import { buildAuditEntry } from '../src/server/security/auditLogger.js';
 import { sanitizeText } from '../src/server/security/securityMiddleware.js';
 import {
+  SECURITY_POLICY,
+  generateBase32Secret,
+  generateTotpCode,
+  verifyTotpCode,
+  encryptSecret,
+  decryptSecret,
+  evaluateLockoutWindow,
+} from '../src/server/security/mfaService.js';
+import {
   getFxRateTable,
   getSimulatedMetalPrices,
 } from '../src/server/modules/fxAndMetalsService.js';
 
-describe('RTM — UR-1 / US-01: AuthenticationTest & Security Controls', () => {
+describe('RTM — UR-1 / US-01: AuthenticationTest, TOTP 2FA, Lockout & Security Controls', () => {
   it('enforces server-side account ownership and rejects cross-user access with a neutral message', () => {
     const account = { id: 'acc-1', ownerId: 'user-owner', status: 'ACTIVE' };
     expect(() => assertAccountOwnership(account, 'user-owner')).not.toThrow();
@@ -49,6 +58,66 @@ describe('RTM — UR-1 / US-01: AuthenticationTest & Security Controls', () => {
     expect(entry.details).not.toContain('eyJhbGciOi');
     expect(entry.details).toContain('[REDACTED]');
     expect(entry.outcome).toBe('REJECTED');
+  });
+
+  it('generates and verifies RFC 6238 6-digit TOTP codes and blocks code replay (SR-1.3)', () => {
+    const secret = generateBase32Secret();
+    const nowMs = 1766500000000;
+    const step = Math.floor(nowMs / 1000 / SECURITY_POLICY.TOTP_STEP_SECONDS);
+    const validCode = generateTotpCode(secret, step);
+
+    expect(validCode).toMatch(/^\d{6}$/);
+    const first = verifyTotpCode(secret, validCode, { nowMs, lastUsedStep: 0 });
+    expect(first.valid).toBe(true);
+    expect(first.replayed).toBe(false);
+    expect(first.matchedStep).toBe(step);
+
+    // Replay of the exact same code in the same time step must be rejected
+    const replay = verifyTotpCode(secret, validCode, { nowMs, lastUsedStep: first.matchedStep });
+    expect(replay.valid).toBe(false);
+    expect(replay.replayed).toBe(true);
+
+    // Wrong code must fail
+    const wrong = verifyTotpCode(secret, validCode === '000000' ? '111111' : '000000', {
+      nowMs,
+      lastUsedStep: 0,
+    });
+    expect(wrong.valid).toBe(false);
+  });
+
+  it('encrypts and decrypts MFA secrets at rest using AES-256-GCM with tamper detection', () => {
+    const secret = generateBase32Secret();
+    const enc1 = encryptSecret(secret);
+    const enc2 = encryptSecret(secret);
+    expect(enc1).not.toBe(enc2); // fresh random IV every time
+    expect(enc1).not.toContain(secret);
+    expect(decryptSecret(enc1)).toBe(secret);
+    expect(decryptSecret(enc2)).toBe(secret);
+
+    // Tampered ciphertext must throw
+    const tampered = enc1.slice(0, -2) + (enc1.endsWith('aa') ? 'bb' : 'aa');
+    expect(() => decryptSecret(tampered)).toThrow();
+  });
+
+  it('locks account for 15 minutes after 3 consecutive failed attempts within 5 minutes (SR-1.2)', () => {
+    const t0 = 1766500000000;
+    const fail1 = evaluateLockoutWindow([], t0);
+    expect(fail1.shouldLock).toBe(false);
+    expect(fail1.remainingAttempts).toBe(2);
+
+    const fail2 = evaluateLockoutWindow(fail1.recentFailures, t0 + 60_000);
+    expect(fail2.shouldLock).toBe(false);
+    expect(fail2.remainingAttempts).toBe(1);
+
+    const fail3 = evaluateLockoutWindow(fail2.recentFailures, t0 + 120_000);
+    expect(fail3.shouldLock).toBe(true);
+    expect(fail3.remainingAttempts).toBe(0);
+    expect(fail3.lockedUntilMs).toBe(t0 + 120_000 + 15 * 60 * 1000);
+
+    // Failures older than 5 minutes expire out of the sliding window
+    const afterWindow = evaluateLockoutWindow(fail2.recentFailures, t0 + 7 * 60 * 1000);
+    expect(afterWindow.shouldLock).toBe(false);
+    expect(afterWindow.remainingAttempts).toBe(2);
   });
 });
 
@@ -109,13 +178,11 @@ describe('RTM — UR-5 / US-05: WithdrawalAtomicTest (Overdraft & Min Balance Ru
   it('allows Current account withdrawals up to balance + $500 overdraft and rejects beyond', () => {
     const currentAcc = {
       accountType: 'CURRENT',
-      balanceCents: 10000, // $100.00
-      overdraftLimitCents: 50000, // $500.00
+      balanceCents: 10000,
+      overdraftLimitCents: 50000,
       status: 'ACTIVE',
     };
-    // Exact boundary: $100 - $600 = -$500 (allowed)
     expect(validateWithdrawalRules(currentAcc, 60000)).toBe(-50000);
-    // 1 cent over boundary: -$500.01 (rejected)
     expect(() => validateWithdrawalRules(currentAcc, 60001)).toThrow(
       'This amount is more than your balance plus the $500 overdraft limit.'
     );
@@ -124,13 +191,11 @@ describe('RTM — UR-5 / US-05: WithdrawalAtomicTest (Overdraft & Min Balance Ru
   it('enforces Savings account $100 minimum balance on withdrawals', () => {
     const savingsAcc = {
       accountType: 'SAVINGS',
-      balanceCents: 25000, // $250.00
-      minimumBalanceCents: 10000, // $100.00
+      balanceCents: 25000,
+      minimumBalanceCents: 10000,
       status: 'ACTIVE',
     };
-    // Exact boundary: $250 - $150 = $100 (allowed)
     expect(validateWithdrawalRules(savingsAcc, 15000)).toBe(10000);
-    // 1 cent below $100 minimum: $99.99 (rejected)
     expect(() => validateWithdrawalRules(savingsAcc, 15001)).toThrow(
       'This withdrawal would take your balance below the $100 minimum.'
     );
@@ -157,7 +222,7 @@ describe('SR-4 & SR-5: Currency Exchange & Simulated Gold/Silver', () => {
 });
 
 describe('Architecture Governance: Blueprint & Security Rules Integrity', () => {
-  it('defines all 6 banking collections in firebase-blueprint.json and protects writes in firestore.rules', () => {
+  it('defines all 7 collections in firebase-blueprint.json and enforces MFA + server-only writes in firestore.rules', () => {
     const root = process.cwd();
     const blueprint = JSON.parse(
       fs.readFileSync(path.join(root, 'firebase-blueprint.json'), 'utf8')
@@ -169,12 +234,15 @@ describe('Architecture Governance: Blueprint & Security Rules Integrity', () => 
         '/fxQuotes/{quoteId}',
         '/metalHoldings/{holdingId}',
         '/auditLogs/{auditId}',
+        '/securityProfiles/{uid}',
         '/idempotencyKeys/{keyId}',
       ])
     );
 
     const rules = fs.readFileSync(path.join(root, 'firestore.rules'), 'utf8');
     expect(rules.trimStart().startsWith("rules_version = '2';")).toBe(true);
+    expect(rules).toContain('function isMfaVerified()');
+    expect(rules).toContain('match /securityProfiles/{uid}');
     expect(rules).toContain('allow create, update, delete: if false;');
   });
 });

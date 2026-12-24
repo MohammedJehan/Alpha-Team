@@ -25,10 +25,25 @@ export async function requireAuth(req, res, next) {
 
   try {
     const decoded = await adminAuth.verifyIdToken(idToken);
+    if (!decoded.email_verified) {
+      await recordAuditEvent({
+        ownerId: decoded.uid,
+        actorEmail: decoded.email || '',
+        eventType: 'AUTH_UNVERIFIED_EMAIL_REJECTED',
+        outcome: 'REJECTED',
+        correlationId: req.correlationId,
+        details: 'Blocked access attempt from an account without a verified email address.',
+      });
+      return res.status(403).json({
+        error: 'EMAIL_NOT_VERIFIED',
+        message: 'A verified email address is required to access SecureBank.',
+      });
+    }
     req.user = {
       uid: decoded.uid,
       email: decoded.email || '',
-      emailVerified: Boolean(decoded.email_verified),
+      emailVerified: true,
+      authTime: Number(decoded.auth_time || 0),
       name: decoded.name || decoded.email || 'Bank Customer',
       picture: decoded.picture || '',
       role: 'CUSTOMER',

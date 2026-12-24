@@ -1,6 +1,7 @@
 rules_version = '2';
 
 // Assumed Data Model:
+// - Collection securityProfiles (ID: {uid}) -> server-only fields: ownerId: string, email: string, totpEnabled: bool, totpSecretEnc: string (AES-256-GCM), mfaVerifiedAuthTime: int, sessionExpiresAtMs: int, absoluteExpiresAtMs: int, stepUpVerifiedAtMs: int, lastUsedTotpStep: int, failedAttemptTimestamps: list, lockedUntilMs: int, updatedAt: string
 // - Collection accounts (ID: auto) -> fields: ownerId: string (required, immutable, <= 128), accountNumber: string, accountType: string (CURRENT|SAVINGS), nickname: string (<= 60), balanceCents: int, overdraftLimitCents: int, minimumBalanceCents: int, interestRateBps: int, currency: string, status: string, createdAt: string, updatedAt: string
 // - Collection transactions (ID: auto) -> fields: ownerId: string (required, immutable, <= 128), accountId: string, accountNumber: string, type: string, amountCents: int, balanceAfterCents: int, currency: string, description: string, reference: string, status: string, createdAt: string
 // - Collection fxQuotes (ID: auto) -> fields: ownerId: string (required, immutable, <= 128), sourceAccountId: string, fromCurrency: string, toCurrency: string, rate: number, feePercent: number, sourceAmountCents: int, feeCents: int, targetAmountMinor: int, expiresAt: string, status: string, createdAt: string
@@ -9,46 +10,60 @@ rules_version = '2';
 // - Collection idempotencyKeys (ID: sha256) -> server-only duplicate-request protection records
 //
 // Access Matrix:
-// - accounts: get/list -> authenticated owner only (resource.data.ownerId == request.auth.uid); create/update/delete -> server only via Admin SDK (deny all client writes)
-// - transactions: get/list -> authenticated owner only (resource.data.ownerId == request.auth.uid); create/update/delete -> server only (immutable ledger)
-// - fxQuotes: get/list -> authenticated owner only (resource.data.ownerId == request.auth.uid); create/update/delete -> server only
-// - metalHoldings: get/list -> authenticated owner only (resource.data.ownerId == request.auth.uid); create/update/delete -> server only
-// - auditLogs: get/list -> authenticated owner only (resource.data.ownerId == request.auth.uid); create/update/delete -> server only (append-only immutable audit trail)
+// - accounts: get/list -> authenticated, email-verified, MFA-verified, unlocked, non-expired owner only; create/update/delete -> server only via Admin SDK
+// - transactions: get/list -> authenticated, email-verified, MFA-verified, unlocked, non-expired owner only; create/update/delete -> server only (immutable ledger)
+// - fxQuotes: get/list -> authenticated, email-verified, MFA-verified, unlocked, non-expired owner only; create/update/delete -> server only
+// - metalHoldings: get/list -> authenticated, email-verified, MFA-verified, unlocked, non-expired owner only; create/update/delete -> server only
+// - auditLogs: get/list -> authenticated, email-verified, MFA-verified, unlocked, non-expired owner only; create/update/delete -> server only (append-only immutable audit trail)
+// - securityProfiles: read/write -> server only (deny all client access; stores AES-256-GCM encrypted TOTP secrets & lockout state)
 // - idempotencyKeys: read/write -> server only (deny all client access)
 
 service cloud.firestore {
   match /databases/{database}/documents {
     function isAuthenticated() {
-      return request.auth != null;
+      return request.auth != null && request.auth.token.email_verified == true;
     }
 
-    function isDocumentOwner() {
-      return isAuthenticated() && resource.data.ownerId == request.auth.uid;
+    function isMfaVerified() {
+      return isAuthenticated()
+        && exists(/databases/$(database)/documents/securityProfiles/$(request.auth.uid))
+        && get(/databases/$(database)/documents/securityProfiles/$(request.auth.uid)).data.totpEnabled == true
+        && get(/databases/$(database)/documents/securityProfiles/$(request.auth.uid)).data.mfaVerifiedAuthTime == request.auth.token.auth_time
+        && get(/databases/$(database)/documents/securityProfiles/$(request.auth.uid)).data.lockedUntilMs < request.time.toMillis()
+        && get(/databases/$(database)/documents/securityProfiles/$(request.auth.uid)).data.sessionExpiresAtMs > request.time.toMillis();
+    }
+
+    function isVerifiedDocumentOwner() {
+      return isMfaVerified() && resource.data.ownerId == request.auth.uid;
     }
 
     match /accounts/{accountId} {
-      allow get, list: if isDocumentOwner();
+      allow get, list: if isVerifiedDocumentOwner();
       allow create, update, delete: if false;
     }
 
     match /transactions/{transactionId} {
-      allow get, list: if isDocumentOwner();
+      allow get, list: if isVerifiedDocumentOwner();
       allow create, update, delete: if false;
     }
 
     match /fxQuotes/{quoteId} {
-      allow get, list: if isDocumentOwner();
+      allow get, list: if isVerifiedDocumentOwner();
       allow create, update, delete: if false;
     }
 
     match /metalHoldings/{holdingId} {
-      allow get, list: if isDocumentOwner();
+      allow get, list: if isVerifiedDocumentOwner();
       allow create, update, delete: if false;
     }
 
     match /auditLogs/{auditId} {
-      allow get, list: if isDocumentOwner();
+      allow get, list: if isVerifiedDocumentOwner();
       allow create, update, delete: if false;
+    }
+
+    match /securityProfiles/{uid} {
+      allow read, write: if false;
     }
 
     match /idempotencyKeys/{keyId} {

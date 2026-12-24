@@ -41,7 +41,13 @@ export const corsMiddleware = cors({
     return callback(new Error('Origin not allowed by CORS policy'));
   },
   methods: ['GET', 'POST', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'X-Idempotency-Key', 'X-Correlation-Id'],
+  allowedHeaders: [
+    'Content-Type',
+    'Authorization',
+    'X-Idempotency-Key',
+    'X-Correlation-Id',
+    'X-MFA-Code',
+  ],
 });
 
 /**
@@ -55,6 +61,20 @@ export const apiRateLimiter = rateLimit({
   message: {
     error: 'RATE_LIMITED',
     message: 'Too many requests. Please wait a moment and try again.',
+  },
+});
+
+/**
+ * Strict gateway-level throttling for MFA verification endpoints (brute-force defense).
+ */
+export const mfaRateLimiter = rateLimit({
+  windowMs: 5 * 60 * 1000,
+  max: 12,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    error: 'RATE_LIMITED',
+    message: 'Too many verification attempts from this network. Please wait a few minutes.',
   },
 });
 

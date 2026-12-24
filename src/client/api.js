@@ -71,6 +71,9 @@ async function apiFetch(path, options = {}) {
   if (options.idempotencyKey) {
     headers['X-Idempotency-Key'] = options.idempotencyKey;
   }
+  if (options.mfaCode) {
+    headers['X-MFA-Code'] = String(options.mfaCode).trim();
+  }
 
   const res = await fetch(`/api${path}`, {
     method: options.method || 'GET',
@@ -84,6 +87,8 @@ async function apiFetch(path, options = {}) {
       data?.message || 'Something went wrong and no changes were made. Your balance is unchanged.'
     );
     err.code = data?.error || 'REQUEST_FAILED';
+    err.status = res.status;
+    if (data?.lockedUntil) err.lockedUntil = data.lockedUntil;
     throw err;
   }
   return data;
@@ -92,6 +97,16 @@ async function apiFetch(path, options = {}) {
 export const bankingApi = {
   getFxRates: () => apiFetch('/fx/rates', { authenticated: false }),
   getMetalPrices: () => apiFetch('/metals/prices', { authenticated: false }),
+
+  // Security, 2FA & Session lifecycle
+  getSecurityStatus: () => apiFetch('/security/status'),
+  startMfaEnrollment: () => apiFetch('/security/mfa/enroll/start', { method: 'POST', body: {} }),
+  confirmMfaEnrollment: (code) =>
+    apiFetch('/security/mfa/enroll/confirm', { method: 'POST', body: { code } }),
+  verifyMfa: (code, isStepUp = false) =>
+    apiFetch('/security/mfa/verify', { method: 'POST', body: { code, isStepUp } }),
+  sendHeartbeat: () => apiFetch('/security/heartbeat', { method: 'POST', body: {} }),
+  revokeSession: () => apiFetch('/security/logout', { method: 'POST', body: {} }),
 
   getAccountDetails: (accountId) => apiFetch(`/accounts/${encodeURIComponent(accountId)}`),
 
@@ -108,18 +123,20 @@ export const bankingApi = {
       idempotencyKey,
     }),
 
-  withdraw: (payload, idempotencyKey) =>
+  withdraw: (payload, idempotencyKey, mfaCode = '') =>
     apiFetch('/transactions/withdraw', {
       method: 'POST',
       body: payload,
       idempotencyKey,
+      mfaCode,
     }),
 
-  transfer: (payload, idempotencyKey) =>
+  transfer: (payload, idempotencyKey, mfaCode = '') =>
     apiFetch('/transactions/transfer', {
       method: 'POST',
       body: payload,
       idempotencyKey,
+      mfaCode,
     }),
 
   createFxQuote: (payload) =>
@@ -128,11 +145,12 @@ export const bankingApi = {
       body: payload,
     }),
 
-  confirmFxQuote: (quoteId, idempotencyKey) =>
+  confirmFxQuote: (quoteId, idempotencyKey, mfaCode = '') =>
     apiFetch(`/fx/quotes/${encodeURIComponent(quoteId)}/confirm`, {
       method: 'POST',
       body: {},
       idempotencyKey,
+      mfaCode,
     }),
 
   simulateMetalTrade: (payload, idempotencyKey) =>

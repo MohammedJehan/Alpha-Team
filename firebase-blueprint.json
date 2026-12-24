@@ -335,28 +335,83 @@
         }
       },
       "required": ["ownerId", "operation", "status", "responsePayload", "createdAt"]
+    },
+    "SecurityProfile": {
+      "title": "Customer Security & MFA Profile",
+      "description": "Server-only MFA enrollment, AES-256-GCM encrypted TOTP secret, lockout window, and session expiry state.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "totpEnabled": {
+          "type": "boolean"
+        },
+        "totpSecretEnc": {
+          "type": "string",
+          "description": "AES-256-GCM encrypted Base32 TOTP secret (never exposed to client)"
+        },
+        "mfaVerifiedAuthTime": {
+          "type": "integer"
+        },
+        "sessionExpiresAtMs": {
+          "type": "integer"
+        },
+        "absoluteExpiresAtMs": {
+          "type": "integer"
+        },
+        "stepUpVerifiedAtMs": {
+          "type": "integer"
+        },
+        "lastUsedTotpStep": {
+          "type": "integer"
+        },
+        "lockedUntilMs": {
+          "type": "integer"
+        },
+        "updatedAt": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ownerId",
+        "totpEnabled",
+        "mfaVerifiedAuthTime",
+        "sessionExpiresAtMs",
+        "lockedUntilMs",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
     "/accounts/{accountId}": {
       "schema": "Account",
-      "description": "Customer Current and Savings accounts (owner read, server-only write)"
+      "description": "Customer Current and Savings accounts (MFA-verified owner read, server-only write)"
     },
     "/transactions/{transactionId}": {
       "schema": "Transaction",
-      "description": "Immutable financial ledger entries (owner read, server-only write)"
+      "description": "Immutable financial ledger entries (MFA-verified owner read, server-only write)"
     },
     "/fxQuotes/{quoteId}": {
       "schema": "FxQuote",
-      "description": "Time-limited currency exchange quotes (owner read, server-only write)"
+      "description": "Time-limited currency exchange quotes (MFA-verified owner read, server-only write)"
     },
     "/metalHoldings/{holdingId}": {
       "schema": "MetalHolding",
-      "description": "Simulated Gold/Silver holdings (owner read, server-only write)"
+      "description": "Simulated Gold/Silver holdings (MFA-verified owner read, server-only write)"
     },
     "/auditLogs/{auditId}": {
       "schema": "AuditLog",
-      "description": "Append-only security and transaction audit trail (owner read, server-only write)"
+      "description": "Append-only security and transaction audit trail (MFA-verified owner read, server-only write)"
+    },
+    "/securityProfiles/{uid}": {
+      "schema": "SecurityProfile",
+      "description": "Server-only encrypted MFA secret, lockout, and session state (no direct client access)"
     },
     "/idempotencyKeys/{keyId}": {
       "schema": "IdempotencyKey",

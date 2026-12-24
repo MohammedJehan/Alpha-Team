@@ -2,7 +2,17 @@ import express from 'express';
 import { DomainError } from '../db/unitOfWork.js';
 import { AuditRepository } from '../db/repositories.js';
 import { requireAuth } from '../security/authMiddleware.js';
-import { financialRateLimiter } from '../security/securityMiddleware.js';
+import { financialRateLimiter, mfaRateLimiter } from '../security/securityMiddleware.js';
+import {
+  getSecurityStatus,
+  startMfaEnrollment,
+  confirmMfaEnrollment,
+  verifyMfaChallenge,
+  refreshSessionHeartbeat,
+  revokeMfaSession,
+  requireMfaSession,
+  requireFreshStepUp,
+} from '../security/mfaService.js';
 import {
   listCustomerAccounts,
   getAccountDetails,
@@ -38,12 +48,69 @@ router.get('/metals/prices', (_req, res) => {
   res.json(getSimulatedMetalPrices());
 });
 
-// Authenticated routes (Firebase Admin ID token verification required)
+// Factor 1: Firebase Auth ID token + verified email required on all routes below
 router.use(requireAuth);
 
 router.get('/me', (req, res) => {
   res.json({ user: req.user });
 });
+
+// Factor 2 & Session Lifecycle routes (accessible after Factor 1 sign-in)
+router.get(
+  '/security/status',
+  asyncHandler(async (req, res) => {
+    const security = await getSecurityStatus(req.user);
+    res.json({ security });
+  })
+);
+
+router.post(
+  '/security/mfa/enroll/start',
+  mfaRateLimiter,
+  asyncHandler(async (req, res) => {
+    const enrollment = await startMfaEnrollment(req.user, req.correlationId);
+    res.status(201).json({ enrollment });
+  })
+);
+
+router.post(
+  '/security/mfa/enroll/confirm',
+  mfaRateLimiter,
+  asyncHandler(async (req, res) => {
+    const security = await confirmMfaEnrollment(req.user, req.body?.code, req.correlationId);
+    res.status(200).json({ security });
+  })
+);
+
+router.post(
+  '/security/mfa/verify',
+  mfaRateLimiter,
+  asyncHandler(async (req, res) => {
+    const security = await verifyMfaChallenge(req.user, req.body?.code, req.correlationId, {
+      isStepUp: Boolean(req.body?.isStepUp),
+    });
+    res.status(200).json({ security });
+  })
+);
+
+router.post(
+  '/security/heartbeat',
+  asyncHandler(async (req, res) => {
+    const security = await refreshSessionHeartbeat(req.user);
+    res.json({ security });
+  })
+);
+
+router.post(
+  '/security/logout',
+  asyncHandler(async (req, res) => {
+    const result = await revokeMfaSession(req.user, req.correlationId);
+    res.json(result);
+  })
+);
+
+// Factor 2 Gate: All banking routes below require active, unlocked, MFA-verified session
+router.use(requireMfaSession);
 
 router.get(
   '/accounts',
@@ -96,9 +163,11 @@ router.post(
   })
 );
 
+// High-risk money-out operations enforce SR-1.6 (5-minute step-up MFA freshness)
 router.post(
   '/transactions/withdraw',
   financialRateLimiter,
+  requireFreshStepUp,
   asyncHandler(async (req, res) => {
     const idempotencyKey = req.headers['x-idempotency-key'] || req.body?.idempotencyKey;
     const data = await withdrawFunds(
@@ -113,6 +182,7 @@ router.post(
 router.post(
   '/transactions/transfer',
   financialRateLimiter,
+  requireFreshStepUp,
   asyncHandler(async (req, res) => {
     const idempotencyKey = req.headers['x-idempotency-key'] || req.body?.idempotencyKey;
     const data = await transferFunds(
@@ -136,6 +206,7 @@ router.post(
 router.post(
   '/fx/quotes/:quoteId/confirm',
   financialRateLimiter,
+  requireFreshStepUp,
   asyncHandler(async (req, res) => {
     const idempotencyKey = req.headers['x-idempotency-key'] || req.body?.idempotencyKey;
     const data = await confirmFxQuote(
@@ -183,6 +254,7 @@ router.use((err, req, res, _next) => {
     return res.status(err.statusCode).json({
       error: err.code,
       message: err.message,
+      ...(err.lockedUntil ? { lockedUntil: err.lockedUntil } : {}),
       correlationId: req.correlationId,
     });
   }

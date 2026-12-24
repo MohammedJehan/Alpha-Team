@@ -26,4 +26,5 @@ export const COLLECTIONS = Object.freeze({
   METAL_HOLDINGS: 'metalHoldings',
   AUDIT_LOGS: 'auditLogs',
   IDEMPOTENCY_KEYS: 'idempotencyKeys',
+  SECURITY_PROFILES: 'securityProfiles',
 });
